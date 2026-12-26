@@ -6,8 +6,8 @@ CSVRescue processes untrusted CSV and delimited text files offline on Windows. S
 
 | Version | Runtime | Security Support |
 |---|---|---|
-| 2.0.x | Native Rust + Tauri 2 (x64) | Supported |
-| < 2.0.0 | Legacy .NET / WPF | End of Life |
+| 2.1.x | Native Rust + Tauri 2 (x64) | Supported |
+| < 2.1.0 | Legacy .NET / WPF | End of Life |
 
 ## Security Guarantees & Design Boundaries
 
@@ -18,7 +18,7 @@ CSVRescue processes untrusted CSV and delimited text files offline on Windows. S
    - Standard-user execution (`asInvoker` manifest with `PerMonitorV2` DPI and `longPathAware`).
    - Early startup call to `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` to block current-working-directory DLL preloading.
    - Zero `unsafe` application business logic across the parser, detector, recovery, analysis, or serializer layers.
-   - Strict Tauri Content Security Policy (`default-src 'self'`, `connect-src 'none'`, `object-src 'none'`, `frame-src 'none'`) and narrow capability allowlist (`dialog`, scoped `opener`).
+   - Tauri Content Security Policy that allows only the app's own files (`default-src 'self'`; `connect-src 'self' ipc:` for the calls to the Rust side) and a narrow capability allowlist (window basics and file dialogs).
    - Dependency audit enforced via `cargo audit` and `cargo deny check`.
 
 ## Reporting a Vulnerability
