@@ -2,7 +2,7 @@
 
 All notable changes to CSVRescue follow [Semantic Versioning](https://semver.org/). The workspace version is defined in `Cargo.toml` and `crates/csvrescue-app/tauri.conf.json`.
 
-## [2.1.2] - Unreleased
+## [2.1.2] - 2026-12-27
 
 ### Fixed
 - **Lost characters are always reported.** The warning about characters that Windows-1252 cannot hold looked only at the rows in the preview. It now counts the whole file before saving, and the result is shown after saving too.
