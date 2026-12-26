@@ -7,6 +7,7 @@ use crate::encoding::{encode_output, OutputEncoding};
 use crate::errors::{Error, Result};
 use crate::security;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -63,7 +64,10 @@ pub struct ExportSummary {
     pub decimals_converted: usize,
     pub excel_text_wrapped: usize,
     pub formulas_sanitized: usize,
+    /// Characters the output cannot hold: replaced by `?` in a CSV, left out of a workbook.
     pub lossy_chars: usize,
+    /// Cells cut at Excel's limit of 32,767 characters.
+    pub truncated_cells: usize,
 }
 
 /// Dry-run preview of the first serialized CSV lines before touching disk.
@@ -139,7 +143,7 @@ pub fn to_csv(
                 continue;
             }
 
-            if !is_header && opts.sanitize_formulas {
+            if opts.sanitize_formulas {
                 let (sanitized, did_sanitize) = security::sanitize_formula_cell(&cell_val);
                 if did_sanitize {
                     formulas_sanitized += 1;
@@ -160,6 +164,7 @@ pub fn to_csv(
         excel_text_wrapped,
         formulas_sanitized,
         lossy_chars: 0,
+        truncated_cells: 0,
     };
     (out, summary)
 }
@@ -201,7 +206,7 @@ pub fn preview_export(
     opts: &ExportOptions,
     preview_rows: usize,
 ) -> ExportDryRun {
-    let (_full, mut summary) = to_csv(&doc.recovered_rows, &doc.columns, opts);
+    let (full, mut summary) = to_csv(&doc.recovered_rows, &doc.columns, opts);
     let sample_count = doc.recovered_rows.len().min(preview_rows.max(1));
     let mut sample_opts = opts.clone();
     if sample_opts.selected_rows.is_none() {
@@ -211,7 +216,11 @@ pub fn preview_export(
     }
     let (preview_text, _) = to_csv(&doc.recovered_rows, &doc.columns, &sample_opts);
 
-    let (_, lossy) = encode_output(&preview_text, opts.encoding, opts.utf8_bom);
+    // Count over everything that will be written, not only over the rows shown
+    let lossy = match opts.encoding {
+        OutputEncoding::Utf8 | OutputEncoding::Utf16LeBom => 0,
+        OutputEncoding::Windows1252 => encode_output(&full, opts.encoding, opts.utf8_bom).1,
+    };
     summary.lossy_chars = lossy;
 
     let mut warnings = Vec::new();
@@ -240,6 +249,45 @@ pub fn preview_export(
         summary,
         warnings,
     }
+}
+
+/// Dry-run preview for an `.xlsx` export: what the workbook cannot hold, counted over all rows.
+pub fn preview_xlsx(doc: &CsvDocument, opts: &ExportOptions, preview_rows: usize) -> ExportDryRun {
+    let as_text = ExportOptions {
+        encoding: OutputEncoding::Utf8,
+        excel_text_protect: false,
+        ..opts.clone()
+    };
+    let mut dry_run = preview_export(doc, &as_text, preview_rows);
+
+    let mut losses = CellLosses::default();
+    let active_cols = resolve_column_indices(doc.columns.len(), opts.selected_columns.as_deref());
+    for (r_idx, row) in doc.recovered_rows.iter().enumerate() {
+        let is_header = opts.has_header && r_idx == 0;
+        for &c_idx in &active_cols {
+            let raw = row.get(c_idx).map(String::as_str).unwrap_or("");
+            if let ExcelCell::Text { value, .. } =
+                excel_cell(raw, &doc.columns[c_idx], is_header, opts.sanitize_formulas)
+            {
+                losses.count(&value);
+            }
+        }
+    }
+    dry_run.summary.lossy_chars = losses.dropped_chars;
+    dry_run.summary.truncated_cells = losses.truncated_cells;
+    if losses.truncated_cells > 0 {
+        dry_run.warnings.push(format!(
+            "Excel cells hold at most 32,767 characters: {} cell(s) will be cut. Save as CSV to keep them whole.",
+            losses.truncated_cells
+        ));
+    }
+    if losses.dropped_chars > 0 {
+        dry_run.warnings.push(format!(
+            "{} control character(s) cannot be stored in a workbook and will be left out.",
+            losses.dropped_chars
+        ));
+    }
+    dry_run
 }
 
 /// Writes a clean CSV file atomically to `dest`, refusing to overwrite `source_path`.
@@ -297,7 +345,7 @@ pub fn save_xlsx(
     }
 
     let (file, guard) = security::create_temp_file(dest)?;
-    let write_res: Result<(usize, usize)> = (|| {
+    let write_res: Result<(usize, usize, CellLosses)> = (|| {
         let buf = BufWriter::with_capacity(64 * 1024, file);
         let mut zip = ZipWriter::new(buf);
         let zip_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -316,9 +364,9 @@ pub fn save_xlsx(
         zip.start_file("xl/worksheets/sheet1.xml", zip_opts)
             .map_err(|e| Error::InvalidInput(format!("ZIP creation error: {e}")))?;
 
-        let formulas_sanitized = {
+        let (formulas_sanitized, losses) = {
             let mut sheet_writer = BufWriter::with_capacity(128 * 1024, &mut zip);
-            let sanitized = write_worksheet_xml(
+            let counts = write_worksheet_xml(
                 &mut sheet_writer,
                 rows,
                 columns,
@@ -330,7 +378,7 @@ pub fn save_xlsx(
             sheet_writer
                 .flush()
                 .map_err(|e| Error::io("Failed flushing worksheet XML", e))?;
-            sanitized
+            counts
         };
 
         let buf_back = zip
@@ -342,10 +390,10 @@ pub fn save_xlsx(
         inner_file
             .sync_all()
             .map_err(|e| Error::io("Failed syncing .xlsx file to disk", e))?;
-        Ok((rows.len(), formulas_sanitized))
+        Ok((rows.len(), formulas_sanitized, losses))
     })();
 
-    let (rows_written, formulas_sanitized) = write_res?;
+    let (rows_written, formulas_sanitized, losses) = write_res?;
     guard.persist(dest)?;
     let bytes_written = fs::metadata(dest).map(|m| m.len() as usize).unwrap_or(0);
 
@@ -356,7 +404,8 @@ pub fn save_xlsx(
         decimals_converted: 0,
         excel_text_wrapped: 0,
         formulas_sanitized,
-        lossy_chars: 0,
+        lossy_chars: losses.dropped_chars,
+        truncated_cells: losses.truncated_cells,
     })
 }
 
@@ -381,7 +430,7 @@ fn write_worksheet_xml<W: Write>(
     has_header: bool,
     sanitize_formulas: bool,
     cancel: Option<&AtomicBool>,
-) -> Result<usize> {
+) -> Result<(usize, CellLosses)> {
     w.write_all(
         br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
     )
@@ -420,6 +469,7 @@ fn write_worksheet_xml<W: Write>(
         .map_err(|e| Error::io("Worksheet write failed", e))?;
 
     let mut formulas_sanitized = 0usize;
+    let mut losses = CellLosses::default();
     let mut row_buf = String::with_capacity(512);
     let mut cell_ref = String::with_capacity(16);
 
@@ -443,34 +493,24 @@ fn write_worksheet_xml<W: Write>(
                 continue;
             }
             write_cell_name_into(&mut cell_ref, out_col, row_num);
-            let col_info = &columns[c_idx];
-
-            if !is_header && col_info.kind == ColumnKind::Number {
-                if let Some(inv) = try_parse_number(v, col_info.mark) {
+            let text_val = match excel_cell(v, &columns[c_idx], is_header, sanitize_formulas) {
+                ExcelCell::Number(inv) => {
                     let _ = write!(row_buf, "<c r=\"{cell_ref}\"><v>{inv}</v></c>");
                     continue;
                 }
-            }
-
-            let text_val = if !is_header && sanitize_formulas {
-                let (san, did) = security::sanitize_formula_cell(v);
-                if did {
-                    formulas_sanitized += 1;
+                ExcelCell::Text { value, sanitized } => {
+                    formulas_sanitized += usize::from(sanitized);
+                    value
                 }
-                san
-            } else {
-                v.to_owned()
             };
+            losses.count(&text_val);
 
             let style = if is_header { 2 } else { 1 };
             let _ = write!(
                 row_buf,
                 "<c r=\"{cell_ref}\" t=\"inlineStr\" s=\"{style}\"><is><t xml:space=\"preserve\">"
             );
-            append_xml_escaped(
-                &mut row_buf,
-                truncate_chars(&text_val, EXCEL_MAX_CELL_CHARS),
-            );
+            append_xml_escaped(&mut row_buf, truncate_for_excel(&text_val));
             row_buf.push_str("</t></is></c>");
         }
         row_buf.push_str("</row>");
@@ -480,14 +520,71 @@ fn write_worksheet_xml<W: Write>(
 
     w.write_all(b"</sheetData></worksheet>")
         .map_err(|e| Error::io("Worksheet write failed", e))?;
-    Ok(formulas_sanitized)
+    Ok((formulas_sanitized, losses))
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> &str {
-    match s.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => &s[..byte_idx],
-        None => s,
+enum ExcelCell<'a> {
+    Number(String),
+    Text {
+        value: Cow<'a, str>,
+        sanitized: bool,
+    },
+}
+
+/// How one cell is stored in the workbook, before anything Excel cannot hold is removed.
+fn excel_cell<'a>(
+    raw: &'a str,
+    column: &ColumnInfo,
+    is_header: bool,
+    sanitize_formulas: bool,
+) -> ExcelCell<'a> {
+    if !is_header && column.kind == ColumnKind::Number {
+        if let Some(number) = try_parse_number(raw, column.mark) {
+            return ExcelCell::Number(number);
+        }
     }
+    let (value, sanitized) = if sanitize_formulas {
+        let (value, sanitized) = security::sanitize_formula_cell(raw);
+        (Cow::Owned(value), sanitized)
+    } else {
+        (Cow::Borrowed(raw), false)
+    };
+    ExcelCell::Text { value, sanitized }
+}
+
+/// What a workbook cannot hold of the text given to it.
+#[derive(Debug, Clone, Copy, Default)]
+struct CellLosses {
+    truncated_cells: usize,
+    dropped_chars: usize,
+}
+
+impl CellLosses {
+    fn count(&mut self, text: &str) {
+        let kept = truncate_for_excel(text);
+        self.truncated_cells += usize::from(kept.len() < text.len());
+        self.dropped_chars += kept.chars().filter(|&c| !is_xml_char(c)).count();
+    }
+}
+
+/// Cuts at Excel's cell limit, which counts UTF-16 units: an emoji takes two.
+fn truncate_for_excel(s: &str) -> &str {
+    if s.len() <= EXCEL_MAX_CELL_CHARS {
+        return s; // no character takes fewer bytes than units
+    }
+    let mut units = 0;
+    for (byte_idx, ch) in s.char_indices() {
+        units += ch.len_utf16();
+        if units > EXCEL_MAX_CELL_CHARS {
+            return &s[..byte_idx];
+        }
+    }
+    s
+}
+
+/// XML 1.0 has no way to store the other control characters.
+fn is_xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r') || (ch >= ' ' && !matches!(ch, '\u{FFFE}' | '\u{FFFF}'))
 }
 
 /// Converts 0-based column index and 1-based row number to an Excel A1 reference (`A1`, `XFD1`).
@@ -519,10 +616,8 @@ fn append_xml_escaped(out: &mut String, v: &str) {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '\t' | '\n' | '\r' => out.push(ch),
-            ch if (ch as u32) < 0x20 => {} // invalid XML 1.0 control char
-            '\u{FFFE}' | '\u{FFFF}' => {}  // invalid XML 1.0 non-characters
-            other => out.push(other),
+            other if is_xml_char(other) => out.push(other),
+            _ => {} // counted in CellLosses
         }
     }
 }

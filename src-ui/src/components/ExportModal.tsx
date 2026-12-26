@@ -5,6 +5,7 @@ import type {
   DocumentSummaryDto,
   ExportDryRun,
   ExportOptions,
+  ExportSummary,
   LineEnding,
   OutputEncoding,
 } from "../types";
@@ -16,11 +17,24 @@ interface ExportModalProps {
   config: AppConfig;
   hasHeader: boolean;
   onClose: () => void;
-  onExported: (message: string) => Promise<void>;
+  onExported: (message: string, losses?: string) => Promise<void>;
   onError: (message: string) => void;
 }
 
 type ExportTab = "xlsx" | "csv" | "report";
+
+/** What the saved file could not hold, or undefined when nothing was lost. */
+function describeLosses(saved: ExportSummary, format: "xlsx" | "csv"): string | undefined {
+  const parts: string[] = [];
+  if (saved.lossyChars > 0) {
+    const what = format === "csv" ? 'character(s) were replaced by "?"' : "control character(s) were left out";
+    parts.push(`${saved.lossyChars.toLocaleString()} ${what}`);
+  }
+  if (saved.truncatedCells > 0) {
+    parts.push(`${saved.truncatedCells.toLocaleString()} cell(s) were cut at 32,767 characters`);
+  }
+  return parts.length > 0 ? `Not everything was kept: ${parts.join(" and ")}.` : undefined;
+}
 
 export function ExportModal({
   isOpen,
@@ -75,9 +89,16 @@ export function ExportModal({
     if (!isOpen || tab === "report") return;
     let active = true;
     const opts = buildOptions();
-    void api.previewExport(opts, 18).then((res) => {
-      if (active) setDryRun(res);
-    });
+    // The warnings of the previous options must not be read as those of the new ones
+    setDryRun(null);
+    void api
+      .previewExport(opts, 18, tab === "xlsx")
+      .then((res) => {
+        if (active) setDryRun(res);
+      })
+      .catch((err: unknown) => {
+        if (active) onError(err instanceof Error ? err.message : String(err));
+      });
     return () => {
       active = false;
     };
@@ -117,6 +138,7 @@ export function ExportModal({
         const res = await api.exportXlsx(target, sanitizeFormulas, colsArg);
         await onExported(
           `Saved Excel workbook (${res.rowsWritten.toLocaleString()} rows, ${(res.bytesWritten / 1024).toFixed(1)} KB) to ${target}`,
+          describeLosses(res, "xlsx"),
         );
         onClose();
       } else if (tab === "csv") {
@@ -126,6 +148,7 @@ export function ExportModal({
         const res = await api.exportCsv(target, buildOptions());
         await onExported(
           `Saved clean CSV (${res.rowsWritten.toLocaleString()} rows, ${(res.bytesWritten / 1024).toFixed(1)} KB) to ${target}`,
+          describeLosses(res, "csv"),
         );
         onClose();
       } else {
@@ -362,10 +385,14 @@ export function ExportModal({
             Source file <span className="mono">{doc.fileName}</span> will never be overwritten.
           </span>
           <div style={{ display: "flex", gap: "8px" }}>
-            <button type="button" className="btn" onClick={onClose}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => (saving && tab === "xlsx" ? void api.cancelOperation() : onClose())}
+            >
               Cancel
             </button>
-            <button type="button" className="btn btn-primary" disabled={saving} onClick={handleSave}>
+            <button type="button" className="btn btn-primary" disabled={saving || (tab !== "report" && !dryRun)} onClick={handleSave}>
               {saving ? <CheckIcon size={15} /> : <ExportIcon size={15} />}
               <span>
                 {saving

@@ -274,6 +274,7 @@ function mockSummary(): DocumentSummaryDto {
     endedInsideQuote: false,
     ambiguousRows: mockState.preset === "mojibakeAndQuotes" ? 1 : 0,
     manualEditsCount: mockState.manualEdits.size,
+    droppedEdits: 0,
     canExportXlsx: true,
     problems: [
       ...(cellsAtRisk > 0
@@ -328,7 +329,20 @@ function mockSummary(): DocumentSummaryDto {
   };
 }
 
+let lastChange: Promise<unknown> = Promise.resolve();
+
+/** Commands run on worker threads and could overtake each other; changes to the document must not. */
+function invokeInOrder<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const result = lastChange.then(() => invoke<T>(command, args));
+  lastChange = result.catch(() => undefined);
+  return result;
+}
+
 export const api = {
+  async cancelOperation(): Promise<void> {
+    if (isTauriRuntime()) await invoke("cancel_operation");
+  },
+
   async getBootstrap(): Promise<BootstrapPayload> {
     if (isTauriRuntime()) {
       return invoke("get_bootstrap");
@@ -379,14 +393,14 @@ export const api = {
 
   async openFile(path: string): Promise<DocumentSummaryDto> {
     if (isTauriRuntime()) {
-      return invoke("open_file", { path });
+      return invokeInOrder("open_file", { path });
     }
     return mockSummary();
   },
 
   async loadSample(preset: SamplePreset): Promise<DocumentSummaryDto> {
     if (isTauriRuntime()) {
-      return invoke("load_sample", { preset });
+      return invokeInOrder("load_sample", { preset });
     }
     mockState.preset = preset;
     mockState.manualEdits.clear();
@@ -396,7 +410,7 @@ export const api = {
 
   async updateSettings(settings: CsvSettings): Promise<DocumentSummaryDto> {
     if (isTauriRuntime()) {
-      return invoke("update_settings", { settings });
+      return invokeInOrder("update_settings", { settings });
     }
     mockState.settings = settings;
     return mockSummary();
@@ -558,7 +572,7 @@ export const api = {
 
   async setCellOverride(rowIndex: number, colIndex: number, value: string): Promise<DocumentSummaryDto> {
     if (isTauriRuntime()) {
-      return invoke("set_cell_override", { rowIndex, colIndex, value });
+      return invokeInOrder("set_cell_override", { rowIndex, colIndex, value });
     }
     mockState.manualEdits.set(`${rowIndex}:${colIndex}`, value);
     return mockSummary();
@@ -566,7 +580,7 @@ export const api = {
 
   async revertCellOverride(rowIndex: number, colIndex: number): Promise<DocumentSummaryDto> {
     if (isTauriRuntime()) {
-      return invoke("revert_cell_override", { rowIndex, colIndex });
+      return invokeInOrder("revert_cell_override", { rowIndex, colIndex });
     }
     mockState.manualEdits.delete(`${rowIndex}:${colIndex}`);
     return mockSummary();
@@ -574,7 +588,7 @@ export const api = {
 
   async setColumnKind(colIndex: number, kind: ColumnKind): Promise<DocumentSummaryDto> {
     if (isTauriRuntime()) {
-      return invoke("set_column_kind", { colIndex, kind });
+      return invokeInOrder("set_column_kind", { colIndex, kind });
     }
     mockState.kindOverrides.set(colIndex, kind);
     return mockSummary();
@@ -582,7 +596,7 @@ export const api = {
 
   async setAllColumnsKind(kind: ColumnKind): Promise<DocumentSummaryDto> {
     if (isTauriRuntime()) {
-      return invoke("set_all_columns_kind", { kind });
+      return invokeInOrder("set_all_columns_kind", { kind });
     }
     const sum = mockSummary();
     sum.columns.forEach((c) => mockState.kindOverrides.set(c.index, kind));
@@ -591,7 +605,7 @@ export const api = {
 
   async resetColumnsAuto(): Promise<DocumentSummaryDto> {
     if (isTauriRuntime()) {
-      return invoke("reset_columns_auto");
+      return invokeInOrder("reset_columns_auto");
     }
     mockState.kindOverrides.clear();
     return mockSummary();
@@ -605,9 +619,9 @@ export const api = {
     return ds.fileName.replace(/\.csv$/i, `-clean${extension}`);
   },
 
-  async previewExport(options: ExportOptions, previewRows = 20): Promise<ExportDryRun> {
+  async previewExport(options: ExportOptions, previewRows: number, forExcel: boolean): Promise<ExportDryRun> {
     if (isTauriRuntime()) {
-      return invoke("preview_export", { options, previewRows });
+      return invoke("preview_export", { options, previewRows, forExcel });
     }
     const ds = buildMockDataset(mockState.preset);
     const rows = getEffectiveRows(ds).slice(0, previewRows);
@@ -623,6 +637,7 @@ export const api = {
         excelTextWrapped: 0,
         formulasSanitized: 0,
         lossyChars: 0,
+        truncatedCells: 0,
       },
       warnings: [],
     };
@@ -640,6 +655,7 @@ export const api = {
       excelTextWrapped: 0,
       formulasSanitized: 0,
       lossyChars: 0,
+      truncatedCells: 0,
     };
   },
 
@@ -659,6 +675,7 @@ export const api = {
       excelTextWrapped: 0,
       formulasSanitized: 0,
       lossyChars: 0,
+      truncatedCells: 0,
     };
   },
 

@@ -82,7 +82,7 @@ deny.toml              cargo-deny license, source & advisory policy
 ## Limitations
 
 - Plain `.csv` files have no standard type metadata; export to `.xlsx` whenever preserving leading zeros or long numeric IDs in Excel matters.
-- Excel `.xlsx` worksheets enforce OpenXML limits (`1,048,576` rows, `16,384` columns, `32,767` characters per cell).
+- Excel `.xlsx` worksheets enforce OpenXML limits (`1,048,576` rows, `16,384` columns, `32,767` characters per cell). Longer cells are cut; the export window says how many before and after saving. Save as CSV to keep them whole.
 - Windows 10 (21H2+) and Windows 11 64-bit only (requires Windows WebView2 Runtime).
 
 ## License

@@ -11,12 +11,11 @@ CSVRescue embeds only open-source permissive dependencies verified against [deny
 |---|---|---|---|
 | `encoding_rs` | 0.8.44 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | WHATWG Encoding Standard legacy & multibyte decoders |
 | `serde` | 1.0.229 | `MIT OR Apache-2.0` | Typed serialization across IPC and local JSON storage |
-| `serde_json` | 1.0.154 | `MIT OR Apache-2.0` | Settings, export history, and JSON recovery reports |
+| `serde_json` | 1.0.157 | `MIT OR Apache-2.0` | Settings, export history, and JSON recovery reports |
 | `zip` | 9.5.1 | `MIT` | Pure-Rust `.xlsx` OpenXML container compression (`deflate`) |
 | `windows-sys` | 0.61.2 | `MIT OR Apache-2.0` | Win32 APIs (`MoveFileExW`, `GetLocalTime`, `ShellExecuteW`, DLL hardening) |
 | `tauri` | 2.12.5 | `Apache-2.0 OR MIT` | Native Windows WebView2 shell and IPC boundary |
 | `tauri-plugin-dialog` | 2.8.4 | `Apache-2.0 OR MIT` | Native OS file open / save dialogs |
-| `tauri-plugin-opener` | 2.7.3 | `Apache-2.0 OR MIT` | Safe OS shell integration |
 
 Transitive Windows runtime crate licenses verified in `Cargo.lock`: `MIT`, `Apache-2.0`, `BSD-3-Clause`, `Zlib`, `Unicode-3.0`, `MPL-2.0` (option-ext / WebView2 wrappers where dual-licensed/permissive), `CC0-1.0`, and `Unlicense` / `0BSD`. Full transitive dependency graph can be inspected via `cargo tree -e normal -p csvrescue-app` or `cargo deny list`.
 
@@ -29,7 +28,6 @@ No Node.js runtime ships with CSVRescue; Vite bundles the TypeScript/React prese
 | `react` / `react-dom` | 19.3.1 | `MIT` |
 | `@tauri-apps/api` | 2.12.4 | `Apache-2.0 OR MIT` |
 | `@tauri-apps/plugin-dialog` | 2.8.4 | `Apache-2.0 OR MIT` |
-| `@tauri-apps/plugin-opener` | 2.7.3 | `Apache-2.0 OR MIT` |
 
 Dev-only build toolchain: `vite` (6.4.6), `@vitejs/plugin-react` (4.7.0), `typescript` (5.9.3), `@types/react` / `@types/react-dom` (19.3.0).
 

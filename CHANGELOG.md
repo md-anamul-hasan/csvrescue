@@ -2,6 +2,22 @@
 
 All notable changes to CSVRescue follow [Semantic Versioning](https://semver.org/). The workspace version is defined in `Cargo.toml` and `crates/csvrescue-app/tauri.conf.json`.
 
+## [2.1.2] - Unreleased
+
+### Fixed
+- **Lost characters are always reported.** The warning about characters that Windows-1252 cannot hold looked only at the rows in the preview. It now counts the whole file before saving, and the result is shown after saving too.
+- **Cells cut at Excel's 32,767 character limit are reported** before and after an `.xlsx` export, and so are control characters a workbook cannot store. The limit now counts as Excel does (an emoji takes two).
+- **Manual edits no longer land in another cell** when the delimiter or "skip empty lines" changes. Each edit follows its row; one whose cell can no longer be identified is removed with a warning.
+- Formula neutralization covers the header row.
+- Opening, previewing and saving run in the background, so a large file no longer freezes the window. Opening a file and saving a workbook can be cancelled.
+
+### Security
+- Removed the unused opener plugin and its permission to open any path or address.
+- Updated `serde_json` (1.0.157), `url` (2.5.9) and `cookie` (0.18.4) to patched releases.
+
+### Build
+- Actions are pinned to commits, and publishing runs in its own job, the only one with write access. The release job checks the version and the release notes first.
+
 ## [2.1.1] - 2026-11-19
 
 ### Changed

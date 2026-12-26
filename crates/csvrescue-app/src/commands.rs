@@ -1,11 +1,14 @@
 use crate::state::AppState;
+// Commands that use the document are marked `async`: Tauri then runs them on a worker thread. On the main
+// thread a large file, or waiting for the document lock, would freeze the window.
+
 use csvrescue_core::analysis::ColumnKind;
 use csvrescue_core::core::{CsvDocument, CsvSettings, DocumentSummaryDto, SamplePreset};
 use csvrescue_core::encoding::ENCODING_CHOICES;
 use csvrescue_core::errors::Error;
 use csvrescue_core::export::{
-    preview_export as core_preview_export, save_csv, save_recovery_report, save_xlsx, ExportDryRun,
-    ExportOptions, ExportSummary,
+    preview_export as core_preview_export, preview_xlsx, save_csv, save_recovery_report, save_xlsx,
+    ExportDryRun, ExportOptions, ExportSummary,
 };
 use csvrescue_core::logging::current_local_timestamp;
 use csvrescue_core::preview::{
@@ -32,7 +35,7 @@ pub struct BootstrapPayload {
     pub version: &'static str,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
     let config = state.config.lock().map_err(|e| e.to_string())?.clone();
     let history = state.history_store.list();
@@ -62,7 +65,7 @@ pub fn set_config(new_config: AppConfig, state: State<'_, AppState>) -> Result<A
     Ok(clean)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_file(path: String, state: State<'_, AppState>) -> Result<DocumentSummaryDto, String> {
     let repair_double_encoding = {
         let cfg = state.config.lock().map_err(|e| e.to_string())?;
@@ -73,7 +76,9 @@ pub fn open_file(path: String, state: State<'_, AppState>) -> Result<DocumentSum
         ..CsvSettings::default()
     };
 
-    let doc = CsvDocument::load(Path::new(&path), settings).map_err(|e| {
+    state.cancel.store(false, Ordering::Relaxed);
+    let loaded = CsvDocument::load_cancellable(Path::new(&path), settings, Some(&state.cancel));
+    let doc = loaded.map_err(|e| {
         state.logger.error("open", &format!("{path}: {e}"));
         e.to_string()
     })?;
@@ -103,7 +108,7 @@ pub fn open_file(path: String, state: State<'_, AppState>) -> Result<DocumentSum
     Ok(summary)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn load_sample(
     preset: SamplePreset,
     state: State<'_, AppState>,
@@ -130,7 +135,7 @@ pub fn load_sample(
     Ok(summary)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_settings(
     settings: CsvSettings,
     state: State<'_, AppState>,
@@ -144,7 +149,7 @@ pub fn update_settings(
     Ok(doc.summary_dto())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn query_preview(
     query: PreviewQuery,
     state: State<'_, AppState>,
@@ -157,7 +162,7 @@ pub fn query_preview(
     Ok(core_query_preview(doc, &query))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_row_comparison(
     row_index: usize,
     state: State<'_, AppState>,
@@ -172,7 +177,7 @@ pub fn get_row_comparison(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_cell_override(
     row_index: usize,
     col_index: usize,
@@ -188,7 +193,7 @@ pub fn set_cell_override(
     Ok(doc.summary_dto())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn revert_cell_override(
     row_index: usize,
     col_index: usize,
@@ -203,7 +208,7 @@ pub fn revert_cell_override(
     Ok(doc.summary_dto())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_column_kind(
     col_index: usize,
     kind: ColumnKind,
@@ -222,7 +227,7 @@ pub fn set_column_kind(
     Ok(doc.summary_dto())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_all_columns_kind(
     kind: ColumnKind,
     state: State<'_, AppState>,
@@ -236,7 +241,7 @@ pub fn set_all_columns_kind(
     Ok(doc.summary_dto())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_columns_auto(state: State<'_, AppState>) -> Result<DocumentSummaryDto, String> {
     let mut doc_guard = state.doc.lock().map_err(|e| e.to_string())?;
     let doc = doc_guard
@@ -247,7 +252,7 @@ pub fn reset_columns_auto(state: State<'_, AppState>) -> Result<DocumentSummaryD
     Ok(doc.summary_dto())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_suggested_export_path(
     extension: String,
     state: State<'_, AppState>,
@@ -263,10 +268,11 @@ pub fn get_suggested_export_path(
         .into_owned())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn preview_export(
     options: ExportOptions,
     preview_rows: Option<usize>,
+    for_excel: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<ExportDryRun, String> {
     let doc_guard = state.doc.lock().map_err(|e| e.to_string())?;
@@ -274,14 +280,15 @@ pub fn preview_export(
         .as_ref()
         .ok_or_else(|| Error::InvalidInput("No active document loaded.".into()).to_string())?;
 
-    Ok(core_preview_export(
-        doc,
-        &options,
-        preview_rows.unwrap_or(25),
-    ))
+    let rows = preview_rows.unwrap_or(25);
+    Ok(if for_excel.unwrap_or(false) {
+        preview_xlsx(doc, &options, rows)
+    } else {
+        core_preview_export(doc, &options, rows)
+    })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_csv(
     target_path: String,
     options: ExportOptions,
@@ -319,15 +326,19 @@ pub fn export_csv(
     state.logger.info(
         "export_csv",
         &format!(
-            "Exported {} ({} rows, {} bytes)",
-            target_path, summary.rows_written, summary.bytes_written
+            "Exported {} ({} rows, {} bytes, {} characters lost, {} cells cut)",
+            target_path,
+            summary.rows_written,
+            summary.bytes_written,
+            summary.lossy_chars,
+            summary.truncated_cells
         ),
     );
 
     Ok(summary)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_xlsx(
     target_path: String,
     sanitize_formulas: bool,
@@ -377,15 +388,19 @@ pub fn export_xlsx(
     state.logger.info(
         "export_xlsx",
         &format!(
-            "Exported {} ({} rows, {} bytes)",
-            target_path, summary.rows_written, summary.bytes_written
+            "Exported {} ({} rows, {} bytes, {} characters lost, {} cells cut)",
+            target_path,
+            summary.rows_written,
+            summary.bytes_written,
+            summary.lossy_chars,
+            summary.truncated_cells
         ),
     );
 
     Ok(summary)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_recovery_report(
     target_path: String,
     markdown: bool,

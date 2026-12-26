@@ -45,6 +45,8 @@ const DEFAULT_SETTINGS: CsvSettings = {
 
 const PAGE_LIMIT = 120;
 
+type ToastKind = "success" | "warning" | "error";
+
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("workbench");
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
@@ -62,14 +64,16 @@ export function App() {
   const [inspectedRow, setInspectedRow] = useState<RowComparisonDto | null>(null);
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
-  const [toast, setToast] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [toast, setToast] = useState<{ kind: ToastKind; text: string } | null>(null);
+  const [opening, setOpening] = useState<boolean>(false);
 
-  const showToast = useCallback((kind: "success" | "error", text: string) => {
+  const showToast = useCallback((kind: ToastKind, text: string) => {
     setToast({ kind, text });
   }, []);
 
   useEffect(() => {
-    if (!toast) return;
+    // A warning about lost data stays until it is dismissed
+    if (!toast || toast.kind === "warning") return;
     const t = setTimeout(() => setToast(null), 5000);
     return () => clearTimeout(t);
   }, [toast]);
@@ -153,6 +157,7 @@ export function App() {
 
   const handleOpenPath = useCallback(
     async (path: string) => {
+      setOpening(true);
       try {
         const nextDoc = await api.openFile(path);
         const boot = await api.getBootstrap();
@@ -169,6 +174,8 @@ export function App() {
         setActiveTab("workbench");
       } catch (err) {
         showToast("error", err instanceof Error ? err.message : String(err));
+      } finally {
+        setOpening(false);
       }
     },
     [showToast],
@@ -251,6 +258,12 @@ export function App() {
       setDoc(updated);
       setPageOffset(0);
       setInspectedRow(null);
+      if (updated.droppedEdits > 0) {
+        showToast(
+          "warning",
+          `${updated.droppedEdits.toLocaleString()} manual edit(s) were removed: with these settings their cells can no longer be identified.`,
+        );
+      }
     } catch (err) {
       showToast("error", err instanceof Error ? err.message : String(err));
     }
@@ -420,12 +433,24 @@ export function App() {
           config={config}
           hasHeader={settings.hasHeader}
           onClose={() => setExportOpen(false)}
-          onExported={async (msg) => {
-            showToast("success", msg);
+          onExported={async (msg, losses) => {
+            if (losses) showToast("warning", `${msg}. ${losses}`);
+            else showToast("success", msg);
             setHistory(await api.getHistory());
           }}
           onError={(errMsg) => showToast("error", errMsg)}
         />
+      )}
+
+      {opening && (
+        <div className="modal-backdrop" role="alertdialog" aria-modal="true" aria-label="Opening file">
+          <div className="modal-panel busy-panel">
+            <span>Opening file...</span>
+            <button type="button" className="btn btn-sm" onClick={() => void api.cancelOperation()}>
+              Cancel
+            </button>
+          </div>
+        </div>
       )}
 
       {toast && (

@@ -151,6 +151,7 @@ export interface DocumentSummaryDto {
   endedInsideQuote: boolean;
   ambiguousRows: number;
   manualEditsCount: number;
+  droppedEdits: number;
   canExportXlsx: boolean;
   problems: string[];
   recovery: RecoverySummary;
@@ -249,6 +250,7 @@ export interface ExportSummary {
   excelTextWrapped: number;
   formulasSanitized: number;
   lossyChars: number;
+  truncatedCells: number;
 }
 
 export interface ExportDryRun {

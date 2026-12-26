@@ -129,6 +129,8 @@ pub struct CsvDocument {
     pub recovery: RecoverySummary,
     pub validation: ValidationReport,
     pub manual_edits: BTreeMap<(usize, usize), String>,
+    /// Manual edits the last settings change could not keep.
+    pub dropped_edits: usize,
 }
 
 /// Serializable summary snapshot used by recovery reports and UI telemetry.
@@ -165,6 +167,7 @@ pub struct DocumentSummaryDto {
     pub ended_inside_quote: bool,
     pub ambiguous_rows: usize,
     pub manual_edits_count: usize,
+    pub dropped_edits: usize,
     pub can_export_xlsx: bool,
     pub problems: Vec<String>,
     pub recovery: RecoverySummary,
@@ -175,10 +178,18 @@ pub struct DocumentSummaryDto {
 impl CsvDocument {
     /// Opens a CSV or delimited text file on disk without ever modifying the source file.
     pub fn load(path: &Path, settings: CsvSettings) -> Result<Self> {
+        Self::load_cancellable(path, settings, None)
+    }
+
+    pub fn load_cancellable(
+        path: &Path,
+        settings: CsvSettings,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
         security::validate_source_file(path)?;
         let bytes =
             fs::read(path).map_err(|e| crate::errors::Error::io("Could not read the file", e))?;
-        Self::from_bytes(&path.to_string_lossy(), &bytes, settings, false, None)
+        Self::from_bytes(&path.to_string_lossy(), &bytes, settings, false, cancel)
     }
 
     /// Loads one of the built-in diagnostic sample presets.
@@ -186,7 +197,9 @@ impl CsvDocument {
         Self::from_bytes(preset.display_name(), &preset.bytes(), settings, true, None)
     }
 
-    /// Re-parses the original raw bytes under updated `settings`, preserving manual edits and matching column overrides.
+    /// Re-parses the original raw bytes under updated `settings`, preserving matching column overrides and every
+    /// manual edit whose cell can still be identified. `dropped_edits` counts the others: guessing would
+    /// overwrite good data somewhere else.
     pub fn update_settings(&mut self, settings: CsvSettings) -> Result<()> {
         let prev_overrides: Vec<Option<ColumnKind>> = self
             .columns
@@ -198,9 +211,16 @@ impl CsvDocument {
             &self.raw_bytes,
             settings,
             self.is_sample,
-            self.manual_edits.clone(),
+            BTreeMap::new(),
             None,
         )?;
+        if !self.manual_edits.is_empty() {
+            updated.manual_edits = self.carry_over_edits(&updated);
+            updated.dropped_edits = self.manual_edits.len() - updated.manual_edits.len();
+            if !updated.manual_edits.is_empty() {
+                updated.recompute_analysis();
+            }
+        }
         if prev_overrides.len() == updated.columns.len() {
             for (idx, col) in updated.columns.iter_mut().enumerate() {
                 if let Some(kind) = prev_overrides[idx] {
@@ -210,6 +230,25 @@ impl CsvDocument {
         }
         *self = updated;
         Ok(())
+    }
+
+    /// The manual edits at their position in `next`: rows are matched by the source line they start on.
+    fn carry_over_edits(&self, next: &CsvDocument) -> BTreeMap<(usize, usize), String> {
+        let same_layout = self.delimiter == next.delimiter
+            && self.settings.escape_mode == next.settings.escape_mode
+            && self.settings.repair_strategy == next.settings.repair_strategy;
+        let before = self.repair(&BTreeMap::new()).rows;
+
+        self.manual_edits
+            .iter()
+            .filter_map(|(&(row, col), value)| {
+                let line = self.parsed.row_start_lines.get(row)?;
+                let new_row = next.parsed.row_start_lines.binary_search(line).ok()?;
+                let (old, new) = (before.get(row)?, next.recovered_rows.get(new_row)?);
+                let same_cell = old == new || (same_layout && old.len() == new.len());
+                same_cell.then(|| ((new_row, col), value.clone()))
+            })
+            .collect()
     }
 
     /// Parses and analyzes raw bytes with the supplied settings and optional manual edits.
@@ -327,14 +366,15 @@ impl CsvDocument {
                 findings: Vec::new(),
             },
             manual_edits,
+            dropped_edits: 0,
         };
 
         doc.recompute_analysis();
         Ok(doc)
     }
 
-    /// Recomputes repairs, column types, and validation after strategy changes or manual cell edits.
-    pub fn recompute_analysis(&mut self) {
+    /// Applies the repair strategy, then the given manual edits, to the parsed rows.
+    fn repair(&self, manual_edits: &BTreeMap<(usize, usize), String>) -> repair::RepairOutput {
         let initial_mark = if self.settings.mark == DecimalMark::Auto {
             let first = usize::from(self.settings.has_header);
             let sample = self
@@ -349,7 +389,7 @@ impl CsvDocument {
             self.settings.mark
         };
 
-        let repaired = repair::apply_repairs(&RepairInput {
+        repair::apply_repairs(&RepairInput {
             original_rows: &self.original_rows,
             base_rows: &self.parsed.rows,
             row_start_lines: &self.parsed.row_start_lines,
@@ -360,9 +400,13 @@ impl CsvDocument {
             has_header: self.settings.has_header,
             decimal_mark: initial_mark,
             strategy: self.settings.repair_strategy,
-            manual_edits: &self.manual_edits,
-        });
+            manual_edits,
+        })
+    }
 
+    /// Recomputes repairs, column types, and validation after strategy changes or manual cell edits.
+    pub fn recompute_analysis(&mut self) {
+        let repaired = self.repair(&self.manual_edits);
         self.recovered_rows = repaired.rows;
         self.recovery = repaired.summary;
 
@@ -593,6 +637,7 @@ impl CsvDocument {
             ended_inside_quote: self.parsed.ended_inside_quote,
             ambiguous_rows: self.recovery.ambiguous_rows,
             manual_edits_count: self.recovery.manual_edits_count,
+            dropped_edits: self.dropped_edits,
             can_export_xlsx: self.recovered_rows.len() <= crate::export::EXCEL_MAX_ROWS,
             problems: self.problems_list(),
             recovery: self.recovery.clone(),

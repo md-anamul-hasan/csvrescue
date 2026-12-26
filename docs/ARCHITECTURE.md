@@ -29,7 +29,7 @@ crates/
     ├── src/main.rs          Win32 DLL search-path hardening, CLI file preload, 22 Tauri commands
     ├── src/state.rs         Thread-safe `AppState` (`Mutex<Option<CsvDocument>>`, `AtomicBool` cancel)
     ├── src/commands.rs      Typed JSON/IPC command bridge
-    ├── capabilities/        Minimal Tauri v2 capability allowlist (`dialog`, scoped `opener`)
+    ├── capabilities/        Minimal Tauri v2 capability allowlist (`dialog`)
     ├── app.manifest         Standard `asInvoker`, `PerMonitorV2`, `longPathAware`, active `UTF-8`
     └── tauri.conf.json      Strict CSP + embedded `src-ui/dist` static bundle
 src-ui/                      TypeScript + React 19 UI (build-time Vite bundle only; no Node.js in release)
